@@ -130,3 +130,49 @@ useEffect(() => {
     )
     result = run_static_async_publication_review(tmp_path, ["layout.tsx"])
     assert "stale-session-closure-publishes-after-await" not in _roots(result)
+
+
+def test_equivalent_ownership_guards_and_negative_controls(tmp_path: Path) -> None:
+    from main_review.static_async_publication_review import _superseded_request_publication
+
+    def flagged(code: str) -> bool:
+        return bool(_superseded_request_publication("controller.js", code))
+
+    def scalar(body: str, capture: str = "const id=++generation;") -> str:
+        return "let unused=0,generation=0; async function load(){" + capture + "setLoading(true);await fetchRows();" + body + "}load();load();"
+
+    assert not flagged(scalar("if(id!==generation)return;setRows(rows);"))
+    assert not flagged(scalar("if(generation!==id)return;setRows(rows);"))
+    assert not flagged(scalar("if(!stopped&&id===generation)setRows(rows);"))
+    assert not flagged(scalar("if(id!==generation){return;}setRows(rows);"))
+    assert flagged(scalar("setRows(rows);"))
+    assert flagged(scalar("if(other!==generation)return;setRows(rows);"))
+    assert flagged(scalar("if(id!==generation&&optional)return;setRows(rows);"))
+    assert flagged(scalar("if(id===generation)return;setRows(rows);"))
+    assert flagged(scalar("if(optional){if(id!==generation)return;}setRows(rows);"))
+    assert flagged(scalar("if(optional)if(id!==generation)return;setRows(rows);"))
+    assert flagged(scalar("if(id!==generation)return;await fetchMore();setRows(rows);"))
+    assert flagged(scalar("if(id!==generation)return;setRows(rows);await fetchMore();setRows(more);"))
+    assert flagged(scalar("if(id!==generation)return;++generation;setRows(rows);"))
+    assert flagged(scalar('/* if(id!==generation)return; */setRows(rows);'))
+    assert flagged(scalar('const msg="if(id!==generation)return;";setRows(rows);'))
+    assert flagged(scalar("if(id!==generation)return;setRows(rows);", "let generation=0;const id=++generation;"))
+    assert flagged(scalar("if(id!==generation)return;setRows(rows);", "let id; if(optional)id=++generation;"))
+    assert flagged(scalar("if(!stopped||id===generation)setRows(rows);"))
+    assert flagged(scalar("if(id!==generation)return;setRows(rows);", "const id=++generation;generation=1;"))
+
+    def abort(body: str, retirement: str = "if(current)current.abort();") -> str:
+        return "let current=null; async function load(){" + retirement + "current=new AbortController();const local=current;setLoading(true);await fetchRows();" + body + "}load();load();"
+
+    assert not flagged(abort("if(local!==current||local.signal.aborted)return;setRows(rows);"))
+    assert not flagged(abort("if(local.signal.aborted)return;setRows(rows);"))
+    assert flagged(abort("if(other.signal.aborted)return;setRows(rows);"))
+    assert flagged(abort("if(local.signal.aborted)return;setRows(rows);", ""))
+    assert flagged(abort("if(local.signal.aborted)return;setRows(rows);", "if(optional)current.abort();"))
+    assert flagged(abort("if(local.signal.aborted)return;await fetchMore();setRows(rows);"))
+    assert flagged(abort("if(local!==current)return;setRows(rows);await fetchMore();setRows(more);"))
+
+    alternative = "let owner=null; async function load(){owner?.abort();const local=new AbortController();owner=local;setLoading(true);await fetchRows();if(local.signal.aborted)return;setRows(rows);}load();load();"
+    assert not flagged(alternative)
+    assert flagged(alternative.replace("owner?.abort();", ""))
+    assert flagged(alternative.replace("if(local.signal.aborted)return;", "if(other.signal.aborted)return;"))

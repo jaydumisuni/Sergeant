@@ -182,37 +182,156 @@ def _dart_provider_ref_after_await(path: str, text: str) -> list[dict[str, Any]]
     return findings
 
 
+# Bounded lexical proof for common JS ownership guards. Do not infer
+# equivalence from variable names, arbitrary comparisons, or a guard in a
+# sibling block. Unsupported control flow remains reviewable.
+_JS_LITERAL = re.compile(r"//[^\n]*|/\*[\s\S]*?\*/|'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"|`(?:\\.|[^`\\])*`")
+_JS_IDENT = r"[A-Za-z_$][\w$]*"
+_JS_OWNER = _JS_IDENT + r"(?:\.current)?"
+_JS_PUBLICATION = re.compile(r"\bset[A-Z][A-Za-z0-9_]*\s*\(")
+
+
+def _mask_js(text: str) -> str:
+    return _JS_LITERAL.sub(lambda m: "".join("\n" if c == "\n" else " " for c in m.group()), text)
+
+
+def _scope_at(body: str, offset: int) -> tuple[int, ...]:
+    stack: list[int] = []
+    for match in re.finditer(r"[{}]", body[:offset]):
+        if match.group() == "{":
+            stack.append(match.start())
+        elif stack:
+            stack.pop()
+    return tuple(stack)
+
+
+def _declares_identifier(text: str, name: str) -> bool:
+    # Include comma-separated declarations, but not object keys or
+    # nested call arguments that happen to use the same spelling.
+    for decl in re.finditer(r"\b(?:let|var|const)\s+([^;]+)", text):
+        value = decl.group(1)
+        depth = 0
+        start = 0
+        for i, ch in enumerate(value + ","):
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth -= 1
+            elif ch == "," and depth == 0:
+                if re.match(rf"\s*{re.escape(name)}\s*(?:=|$)", value[start:i]):
+                    return True
+                start = i + 1
+    return False
+
+
+def _identity_mutated(text: str, local: str, owner: str) -> bool:
+    names = rf"(?:\b{re.escape(owner)}|\b{re.escape(local)})"
+    return bool(re.search(
+        rf"{names}\s*(?:=(?!=)|\+\+|--|[+*/%-]=)|(?:\+\+|--)\s*{names}\b",
+        text,
+    ))
+
+
+def _identity_pairs(before: str, outer: str) -> list[tuple[str, str, bool]]:
+    pairs: list[tuple[str, str, bool]] = []
+    for match in re.finditer(rf"\bconst\s+({_JS_IDENT})\s*=\s*\+\+\s*({_JS_OWNER})(?![\w$.])", before):
+        local, owner = match.groups()
+        if _scope_at(before, match.start()) or before[:match.start()].rstrip()[-1:] not in {"", ";", "{", "}"}:
+            continue
+        root = owner.split(".")[0]
+        if (local != root and _declares_identifier(outer, root) and not _declares_identifier(before, root)
+                and not _identity_mutated(before[match.end():], local, owner)):
+            pairs.append((local, owner, False))
+    controllers = (
+        (rf"\b({_JS_IDENT})\s*=\s*new\s+AbortController\s*\(\s*\)\s*;\s*const\s+({_JS_IDENT})\s*=\s*\1\b", False),
+        (rf"\bconst\s+({_JS_IDENT})\s*=\s*new\s+AbortController\s*\(\s*\)\s*;\s*({_JS_IDENT})\s*=\s*\1\b", True),
+    )
+    for pattern, reversed_order in controllers:
+        for match in re.finditer(pattern, before):
+            first, second = match.groups()
+            owner, local = (second, first) if reversed_order else (first, second)
+            if _scope_at(before, match.start()) or before[:match.start()].rstrip()[-1:] not in {"", ";", "{", "}"}:
+                continue
+            if (not _declares_identifier(outer, owner) or _declares_identifier(before, owner)
+                    or _identity_mutated(before[match.end():], local, owner)):
+                continue
+            prior = before[:match.start()]
+            # Aborted-only guards require retirement of the previous owner.
+            abort = re.search(rf"(?:^|[;{{}}])\s*(?:if\s*\(\s*{re.escape(owner)}\s*\)\s*)?{re.escape(owner)}(?:\?\.)?\.?abort\s*\(\s*\)\s*;\s*$", prior)
+            pairs.append((local, owner, abort is not None))
+    return pairs
+
+
+def _guard_matches(condition: str, pairs: list[tuple[str, str, bool]], *, negative: bool) -> bool:
+    # OR of rejection reasons, or AND of admission requirements. Never
+    # accept the opposite connectives: a matching atom may be optional.
+    atoms = re.split(r"\|\|" if negative else r"&&", condition)
+    if any(("&&" if negative else "||") in atom for atom in atoms):
+        return False
+    operator = r"!==" if negative else r"==="
+    for local, owner, retires in pairs:
+        lhs, rhs = re.escape(local), re.escape(owner)
+        equality = rf"(?:{lhs}\s*{operator}\s*{rhs}|{rhs}\s*{operator}\s*{lhs})"
+        for atom in atoms:
+            atom = atom.strip()
+            if re.fullmatch(equality, atom):
+                return True
+            if negative and retires and atom == local + ".signal.aborted":
+                return True
+    return False
+
+
+def _publication_guarded(body: str, outer: str, first_await: int, publication: int) -> bool:
+    pairs = _identity_pairs(body[:first_await], outer)
+    if not pairs:
+        return False
+    # Do not bless reassigned shared ownership inside the suspended flow.
+    after = body[first_await:publication]
+    pairs = [(l, o, a) for l, o, a in pairs if not _identity_mutated(after, l, o)]
+    if not pairs:
+        return False
+    last_await = max(m.start() for m in re.finditer(r"\bawait\b", body[:publication]))
+    scope = _scope_at(body, publication)
+    for guard in re.finditer(r"(?<![\w$])if\s*\(([^()]*)\)\s*(?:return\b[^;{}]*;|\{\s*return\b[^;{}]*;?\s*\})", body[last_await:publication]):
+        start = last_await + guard.start()
+        guard_scope = _scope_at(body, start)
+        if scope[:len(guard_scope)] != guard_scope:
+            continue
+        # Reject unbraced nesting (e.g. if (optional) if (stale) return).
+        if body[:start].rstrip()[-1:] not in {";", "{", "}"}:
+            continue
+        if _guard_matches(guard.group(1), pairs, negative=True):
+            return True
+    # A positive, direct single-statement admission guard is also valid.
+    tail = body[last_await:publication]
+    guard = re.search(r"if\s*\(([^()]*)\)\s*(?:" + _JS_IDENT + r"\s*=\s*)?$", tail)
+    if guard and body[:last_await+guard.start()].rstrip()[-1:] in {";", "{", "}"}:
+        return _guard_matches(guard.group(1), pairs, negative=False)
+    return False
+
+
 def _superseded_request_publication(path: str, text: str) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
     functions = _js_functions(text)
     for name, (body, body_offset) in functions.items():
         if len(re.findall(rf"\b{re.escape(name)}\s*\(", text)) < 2:
             continue
-        awaits = list(re.finditer(r"\bawait\b", body))
+        masked = _mask_js(body)
+        awaits = list(re.finditer(r"\bawait\b", masked))
         if not awaits:
             continue
         first_await = awaits[0]
-        before = body[: first_await.start()]
-        after = body[first_await.end() :]
-        if re.search(r"\bset[A-Z][A-Za-z0-9_]*\s*\(", before) is None:
+        if _JS_PUBLICATION.search(masked[:first_await.start()]) is None:
             continue
-        state_write = re.search(r"\bset[A-Z][A-Za-z0-9_]*\s*\(", after)
+        # Every resumed publication must carry a current ownership proof.
+        # Recheck after a further suspension, including error paths.
+        writes = list(_JS_PUBLICATION.finditer(masked, first_await.end()))
+        state_write = next((w for w in writes if not _publication_guarded(
+            masked, _mask_js(text[:body_offset]), first_await.start(), w.start())), None)
         if state_write is None:
             continue
-        request_identity = re.search(
-            r"(?:request|load|generation|epoch)[A-Za-z0-9_]*(?:Ref)?\.current|\+\+\s*[A-Za-z_$][\w$]*\.current",
-            body,
-            re.I,
-        )
-        post_guard = re.search(
-            r"if\s*\([^)]*(?:request|load|generation|epoch)[^)]*(?:!==|!=)[^)]*\)\s*return",
-            after[: state_write.start()],
-            re.I,
-        )
-        if request_identity is not None and post_guard is not None:
-            continue
         await_line = _line(text, body_offset + first_await.start())
-        write_line = _line(text, body_offset + first_await.end() + state_write.start())
+        write_line = _line(text, body_offset + state_write.start())
         findings.append(
             _finding(
                 root_cause="superseded-request-publishes-component-state",
@@ -221,13 +340,13 @@ def _superseded_request_publication(path: str, text: str) -> list[dict[str, Any]
                 message="A re-entrant async loader can publish state from an older invocation after a newer invocation has started.",
                 evidence=(
                     f"{name} has multiple call sites, sets loading state before suspending at line {await_line}, and publishes component state at line {write_line}. "
-                    "No per-invocation request/generation identity gates the post-await write."
+                    "A current ownership guard could not be established for this resumed publication."
                 ),
                 supporting=(f"{path}:{await_line}", f"{path}:{write_line}"),
                 falsifiers=(
                     "Checked that the async function has more than one call site.",
-                    "Checked for a request-id, generation, or epoch token captured per invocation.",
-                    "Checked for a post-await comparison that rejects a superseded invocation.",
+                    "Checked for a captured shared generation or AbortController identity.",
+                    "Checked for a matching ownership guard on the resumed publication path.",
                 ),
                 verification="Assign each invocation a monotonically increasing request identity and gate every post-await state publication on still being the latest request.",
                 confidence=0.95,

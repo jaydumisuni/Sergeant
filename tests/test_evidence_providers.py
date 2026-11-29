@@ -147,3 +147,22 @@ def test_battle_aware_provider_detects_django_query_string_patterns(tmp_path: Pa
 
     assert "Query-string merge logic should use explicit URL query detection instead of checking for a raw question mark." in messages
     assert "Regression tests cover existing destination query strings and incoming request query strings." in messages
+
+
+def test_contextual_fixture_tokens_preserve_real_secret_detection(tmp_path: Path) -> None:
+    root = tmp_path / "tests"
+    root.mkdir()
+    test_import = 'import {it,expect} from "vitest";\n'
+    local = ('const client = new Client({\n  baseUrl: "http://127.0.0.1:5056",\n'
+             '  token: "legacy-local-token",\n});\nexpect(client.capabilities()).toEqual({});\n')
+    mock = ('const TOKEN = "abc_test-device-token";\n'
+            'const deps={resolveDeviceToken:async(env,token)=>token===TOKEN?{}:null};\n')
+    (root / "local.test.ts").write_text(test_import + local)
+    (root / "mock.test.ts").write_text(test_import + mock)
+    (root / "unbound.test.ts").write_text(test_import + 'const TOKEN = "abc_test-device-token";\n')
+    (root / "remote.test.ts").write_text(test_import + local.replace("127.0.0.1", "remote.example"))
+    (root / "live.test.ts").write_text(test_import + mock.replace("abc_test-device-token", "abc_test-34d89a2015cfc91a"))
+    (root / "provider.test.ts").write_text(test_import + mock.replace("abc_test-device-token", "ghp_" + "A"*36))
+    (tmp_path / "production.ts").write_text(test_import + mock)
+    secret_paths = {f["path"] for f in collect_evidence(tmp_path)["findings"] if f["provider"] == "secret-scanner"}
+    assert secret_paths == {"tests/unbound.test.ts", "tests/remote.test.ts", "tests/live.test.ts", "tests/provider.test.ts", "production.ts"}
