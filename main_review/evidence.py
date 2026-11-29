@@ -103,6 +103,50 @@ def _placeholder_secret(match: re.Match[str]) -> bool:
     return normalized in SECRET_PLACEHOLDERS or normalized.startswith(("example-", "fake-", "test-", "your-", "must-not-", "must_not_"))
 
 
+def _verified_test_placeholder(path: str, lines: list[str], index: int, match: re.Match[str]) -> bool:
+    """Recognize narrow, human-readable fixture values with local test evidence.
+
+    Do not exempt a directory, arbitrary token containing 'test', or
+    provider-shaped credentials merely because they occur in a test.
+    """
+    file = Path(path)
+    if not re.search(r"\.(?:test|spec)\.[jt]sx?$", file.name):
+        return False
+    if not any(part in {"test", "tests", "__tests__"} for part in file.parts):
+        return False
+    if match.group(1).lower() != "token":
+        return False
+    value = match.group(2)
+    if any(pattern.search(value) for label, pattern in SECRET_PATTERNS if label != "generic api key assignment"):
+        return False
+    source = "\n".join(lines)
+    if not re.search(r"""from\s*["'](?:vitest|jest|@jest/globals|node:test)["']""", source):
+        return False
+    # Legacy local driver configuration fixture: explicit loopback and a
+    # capability-selection assertion, not a remote authentication attempt.
+    if value == "legacy-local-token":
+        window = "\n".join(lines[max(0,index-6):index+12])
+        return bool(re.search(r"""baseUrl\s*:\s*["']http://(?:127\.0\.0\.1|localhost):[0-9]+["']""", window)
+                    and re.search(r"expect\([^\n]+\.capabilities\(\)\)", window))
+    # A fixture-only token with a readable test marker, bound to a mock
+    # resolver by an exact comparison. No broad substring allowlist.
+    if not re.fullmatch(r"[a-z]{2,12}[_-]test(?:[-_][a-z]{2,12}){1,3}", value):
+        return False
+    declaration = re.match(r"\s*const\s+([A-Za-z_$][\w$]*)\s*=", lines[index])
+    if not declaration:
+        return False
+    name = re.escape(declaration.group(1))
+    for resolver in re.finditer(r"\bresolve[A-Za-z0-9_]*Token\s*:\s*async\s*(?:\(([^()]*)\)|([A-Za-z_$][\w$]*))\s*=>\s*(?:\{\s*return\s+)?([^\n;]+)", source):
+        params = (resolver.group(1) or resolver.group(2)).split(",")
+        for param in params:
+            arg = param.strip()
+            if not re.fullmatch(r"[A-Za-z_$][\w$]*", arg):
+                continue
+            if re.match(rf"(?:{re.escape(arg)}\s*===\s*{name}\b|{name}\s*===\s*{re.escape(arg)}\b)", resolver.group(3)):
+                return True
+    return False
+
+
 def _public_browser_client_api_key(
     path: str,
     lines: list[str],
@@ -149,6 +193,7 @@ class SecretEvidenceProvider:
                         continue
                     if label == "generic api key assignment" and (
                         _placeholder_secret(match)
+                        or _verified_test_placeholder(file.path, lines, number - 1, match)
                         or _public_browser_client_api_key(file.path, lines, number - 1, match)
                     ):
                         continue
