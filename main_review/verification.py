@@ -7,6 +7,7 @@ engineering-verified, not only CI-verified.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+import json
 from pathlib import Path
 from typing import Literal
 
@@ -46,9 +47,46 @@ def _exists(root: Path, *parts: str) -> bool:
     return (root.joinpath(*parts)).exists()
 
 
+def _valid_repo_cookpit_profile(path: Path) -> bool:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    if data.get("schema") != "ttg.cookpit.project-profile.v1" or data.get("path") != ".":
+        return False
+
+    def has_gating_lane(name: str) -> bool:
+        lane = data.get(name)
+        if not isinstance(lane, dict):
+            return False
+        commands = lane.get("commands")
+        if not isinstance(commands, list) or not commands:
+            return False
+        for command in commands:
+            if isinstance(command, list):
+                if command and all(isinstance(item, str) and item for item in command):
+                    return True
+                continue
+            if not isinstance(command, dict) or command.get("gating", True) is not True:
+                continue
+            argv = command.get("argv")
+            if isinstance(argv, list) and argv and all(isinstance(item, str) and item for item in argv):
+                return True
+        return False
+
+    return has_gating_lane("micro") and has_gating_lane("heavy")
+
+
 def _has_any_ci(root: Path) -> bool:
     workflows = root / ".github" / "workflows"
-    return workflows.exists() and any(path.suffix.lower() in {".yml", ".yaml"} for path in workflows.iterdir())
+    if workflows.exists() and any(path.suffix.lower() in {".yml", ".yaml"} for path in workflows.iterdir()):
+        return True
+    integrations = root / "integrations"
+    if not integrations.is_dir():
+        return False
+    return any(_valid_repo_cookpit_profile(path) for path in integrations.glob("cookpit*.json"))
 
 
 def _has_manifest(root: Path) -> bool:
@@ -132,7 +170,7 @@ def _generic_checks(root_path: Path) -> list[VerificationCheck]:
         VerificationCheck(
             name="ci_workflow",
             passed=_has_any_ci(root_path),
-            evidence="Repository should include at least one CI workflow file.",
+            evidence="Repository should include a CI workflow or a valid clean-clone Cookpit profile.",
         ),
         VerificationCheck(
             name="tests_present",

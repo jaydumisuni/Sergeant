@@ -54,13 +54,17 @@ def check_claims_match_implementation(root: str | Path = ".") -> dict[str, Any]:
                 "evidence": "Claims must match implementation before release.",
             }
         )
-    if "clean-clone" in docs_text and not (root_path / ".github" / "workflows" / "ci.yml").exists():
+    generic_verification = verify_repository_standard(root_path, mode="generic")
+    ci_proof_present = any(
+        check.name == "ci_workflow" and check.passed for check in generic_verification.checks
+    )
+    if "clean-clone" in docs_text and not ci_proof_present:
         findings.append(
             {
                 "severity": "major",
                 "category": "proof",
-                "message": "Clean-clone proof is documented but CI workflow is missing.",
-                "evidence": "Proof claims need executable proof path.",
+                "message": "Clean-clone proof is documented but executable CI/Cookpit proof is missing.",
+                "evidence": "Proof claims need an executable repository-local proof path.",
             }
         )
     return {"finding_count": len(findings), "findings": findings}

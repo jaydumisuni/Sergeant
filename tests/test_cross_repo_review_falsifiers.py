@@ -72,3 +72,54 @@ def test_invalid_pyproject_toml_fails_closed_without_misclassifying_repository(t
     (tmp_path / "pyproject.toml").write_text('[project\nname = "sergeant-reviewer"\n')
     report = check_claims_match_implementation(tmp_path)
     assert report["finding_count"] == 0
+
+
+def test_clean_clone_claim_accepts_valid_repository_local_cookpit_profile(tmp_path: Path) -> None:
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "proof.md").write_text("This clean-clone proof is executable.\n", encoding="utf-8")
+    (tmp_path / "integrations").mkdir()
+    (tmp_path / "integrations" / "cookpit-project.json").write_text(
+        """{
+  "schema": "ttg.cookpit.project-profile.v1",
+  "project_id": "fixture",
+  "name": "Fixture",
+  "repository": "example/fixture",
+  "path": ".",
+  "cadence": "manual",
+  "protected_branches": ["main"],
+  "micro": {"interval_minutes": 10, "commands": [{"argv": ["python3", "-V"], "gating": true}]},
+  "heavy": {"interval_minutes": 20, "commands": [{"argv": ["python3", "-V"], "gating": true}]}
+}
+""",
+        encoding="utf-8",
+    )
+
+    report = check_claims_match_implementation(tmp_path)
+
+    assert report["finding_count"] == 0
+
+
+def test_clean_clone_claim_rejects_empty_cookpit_profile(tmp_path: Path) -> None:
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "proof.md").write_text("This clean-clone proof is executable.\n", encoding="utf-8")
+    (tmp_path / "integrations").mkdir()
+    (tmp_path / "integrations" / "cookpit-project.json").write_text(
+        """{
+  "schema": "ttg.cookpit.project-profile.v1",
+  "project_id": "fixture",
+  "name": "Fixture",
+  "repository": "example/fixture",
+  "path": ".",
+  "cadence": "manual",
+  "protected_branches": ["main"],
+  "micro": {"interval_minutes": 10, "commands": []},
+  "heavy": {"interval_minutes": 20, "commands": []}
+}
+""",
+        encoding="utf-8",
+    )
+
+    report = check_claims_match_implementation(tmp_path)
+
+    assert report["finding_count"] == 1
+    assert report["findings"][0]["category"] == "proof"
