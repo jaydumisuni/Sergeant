@@ -225,3 +225,11 @@ def test_command_center_has_single_mission_execution_boundary() -> None:
     assert ".github/workflows/multiplatform-proof.yml" in closure
     assert "scripts/build-command-center-preview.js" in closure
     assert "one active mission per IDE host" in closure
+
+def test_multiplatform_browser_proof_uses_playwright_supported_runner() -> None:
+    workflow = (ROOT / ".github" / "workflows" / "multiplatform-proof.yml").read_text(encoding="utf-8")
+    browser_job = workflow.split("  python-vscode-and-ui:", 1)[1].split("  jetbrains:", 1)[0]
+
+    assert "runs-on: ubuntu-24.04" in browser_job
+    assert "runs-on: ubuntu-latest" not in browser_job
+    assert "@playwright/test@1.52.0" in browser_job

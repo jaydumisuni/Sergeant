@@ -19,7 +19,9 @@ permissions:
 jobs:
   python-vscode-and-ui:
     name: Python, VS Code and Command Center proof
-    runs-on: ubuntu-latest
+    # Playwright 1.52 has no Chromium dependency bundle for Ubuntu 26.04.
+    # Keep this browser-proof lane on the supported Ubuntu 24.04 image.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
